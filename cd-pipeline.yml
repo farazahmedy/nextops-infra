@@ -1,0 +1,293 @@
+# Standalone CD Pipeline for Azure Infrastructure Deployment
+# Optional: To auto-trigger after CI succeeds on main, uncomment and set your CI pipeline name:
+# resources:
+#   pipelines:
+#     - pipeline: ci
+#       source: "<Your-CI-Pipeline-Name>"
+#       trigger:
+#         branches:
+#           include:
+#             - main
+
+trigger: none
+pr: none
+
+parameters:
+  - name: environment
+    displayName: "Target Environment"
+    type: string
+    default: "dev"
+    values:
+      - dev
+      - qa
+      - prod
+
+  - name: terraformVersion
+    displayName: "Terraform Version"
+    type: string
+    default: "1.14.8"
+
+  - name: azureServiceConnection
+    displayName: "Azure Service Connection Name"
+    type: string
+    default: "azure-service-connection"
+
+  - name: requireManualApproval
+    displayName: "Require Manual Approval Before Apply"
+    type: boolean
+    default: true
+
+  - name: approvalNotifyUsers
+    displayName: "Approval Notification Emails (comma-separated, optional)"
+    type: string
+    default: ""
+
+  - name: useRemoteBackend
+    displayName: "Use Remote AzureRM Backend State"
+    type: boolean
+    default: false
+
+  - name: backendResourceGroupName
+    displayName: "Backend Resource Group (if Remote Backend enabled)"
+    type: string
+    default: "rg-terraform-state"
+
+  - name: backendStorageAccountName
+    displayName: "Backend Storage Account (if Remote Backend enabled)"
+    type: string
+    default: "stnextopstfstate"
+
+  - name: backendContainerName
+    displayName: "Backend Container Name (if Remote Backend enabled)"
+    type: string
+    default: "tfstate"
+
+variables:
+  workingDirectory: "env/${{ parameters.environment }}"
+  backendKey: "${{ parameters.environment }}.terraform.tfstate"
+  TF_IN_AUTOMATION: "true"
+
+stages:
+  # ============================================================================
+  # STAGE 1: Terraform Init
+  # ============================================================================
+  - stage: CD_Terraform_Init
+    displayName: "1. Terraform Init (${{ parameters.environment }})"
+    jobs:
+      - job: Init
+        displayName: "Terraform Init"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+            displayName: "Install Terraform"
+
+          - ${{ if eq(parameters.useRemoteBackend, true) }}:
+            - task: AzureCLI@2
+              displayName: "Terraform Init (Remote Backend)"
+              inputs:
+                azureSubscription: "${{ parameters.azureServiceConnection }}"
+                scriptType: "bash"
+                scriptLocation: "inlineScript"
+                addSpnToEnvironment: true
+                workingDirectory: "$(workingDirectory)"
+                inlineScript: |
+                  set -euo pipefail
+                  export ARM_CLIENT_ID="$servicePrincipalId"
+                  export ARM_TENANT_ID="$tenantId"
+                  export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                  if [ -n "${idToken:-}" ]; then
+                    export ARM_USE_OIDC=true
+                    export ARM_OIDC_TOKEN="$idToken"
+                  else
+                    export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                  fi
+
+                  terraform init -input=false \
+                    -backend-config="resource_group_name=${{ parameters.backendResourceGroupName }}" \
+                    -backend-config="storage_account_name=${{ parameters.backendStorageAccountName }}" \
+                    -backend-config="container_name=${{ parameters.backendContainerName }}" \
+                    -backend-config="key=$(backendKey)"
+
+          - ${{ if eq(parameters.useRemoteBackend, false) }}:
+            - bash: |
+                set -euo pipefail
+                cd "$(workingDirectory)"
+                terraform init -input=false -backend=false
+              displayName: "Terraform Init (Local)"
+
+          - bash: |
+              set -euo pipefail
+              cd "$(workingDirectory)"
+              mkdir -p "$(Build.ArtifactStagingDirectory)/tf-init"
+              tar -czf "$(Build.ArtifactStagingDirectory)/tf-init/tf-init.tar.gz" .terraform .terraform.lock.hcl
+            displayName: "Archive Init Providers"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Init Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tf-init"
+              artifact: "cd-tf-init-${{ parameters.environment }}"
+              publishLocation: "pipeline"
+
+  # ============================================================================
+  # STAGE 2: Terraform Plan (Pre-Approval Preview)
+  # ============================================================================
+  - stage: CD_Terraform_Plan
+    displayName: "2. Terraform Plan (${{ parameters.environment }})"
+    dependsOn: CD_Terraform_Init
+    condition: succeeded()
+    jobs:
+      - job: Plan
+        displayName: "Terraform Plan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+            displayName: "Install Terraform"
+
+          - task: DownloadPipelineArtifact@2
+            displayName: "Download Init Artifact"
+            inputs:
+              buildType: "current"
+              artifactName: "cd-tf-init-${{ parameters.environment }}"
+              targetPath: "$(Pipeline.Workspace)/tf-init"
+
+          - task: AzureCLI@2
+            displayName: "Terraform Plan"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: "bash"
+              scriptLocation: "inlineScript"
+              addSpnToEnvironment: true
+              workingDirectory: "$(workingDirectory)"
+              inlineScript: |
+                set -euo pipefail
+                tar -xzf "$(Pipeline.Workspace)/tf-init/tf-init.tar.gz"
+
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                if [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                fi
+
+                VAR_FILE_ARG=""
+                if [ -f "terraform.tfvars" ]; then
+                  VAR_FILE_ARG="-var-file=terraform.tfvars"
+                fi
+
+                terraform plan -input=false $VAR_FILE_ARG -out=tfplan
+                mkdir -p "$(Build.ArtifactStagingDirectory)/tf-plan"
+                cp tfplan "$(Build.ArtifactStagingDirectory)/tf-plan/tfplan"
+                terraform show -no-color tfplan > "$(Build.ArtifactStagingDirectory)/tf-plan/tfplan.txt"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Plan Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tf-plan"
+              artifact: "cd-tf-plan-${{ parameters.environment }}"
+              publishLocation: "pipeline"
+
+  # ============================================================================
+  # STAGE 3: Manual Approval Gate
+  # ============================================================================
+  - ${{ if eq(parameters.requireManualApproval, true) }}:
+    - stage: CD_Manual_Approval
+      displayName: "3. Manual Approval (${{ parameters.environment }})"
+      dependsOn: CD_Terraform_Plan
+      condition: succeeded()
+      jobs:
+        - job: Wait_For_Approval
+          displayName: "Manual Approval Gate"
+          pool: server
+          timeoutInMinutes: 1440
+          steps:
+            - task: ManualValidation@0
+              displayName: "Approve Deploy to ${{ parameters.environment }}"
+              inputs:
+                ${{ if ne(parameters.approvalNotifyUsers, '') }}:
+                  notifyUsers: "${{ parameters.approvalNotifyUsers }}"
+                instructions: |
+                  Review `cd-tf-plan-${{ parameters.environment }}/tfplan.txt`, then Approve to run `terraform apply` on **${{ parameters.environment }}**.
+                onTimeout: "reject"
+
+  # ============================================================================
+  # STAGE 4: Terraform Apply
+  # ============================================================================
+  - stage: CD_Terraform_Apply
+    displayName: "4. Terraform Apply (${{ parameters.environment }})"
+    ${{ if eq(parameters.requireManualApproval, true) }}:
+      dependsOn: CD_Manual_Approval
+    ${{ if eq(parameters.requireManualApproval, false) }}:
+      dependsOn: CD_Terraform_Plan
+    condition: succeeded()
+    jobs:
+      - deployment: Apply
+        displayName: "Terraform Apply"
+        environment: "nextops-${{ parameters.environment }}"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - bash: |
+                    set -euo pipefail
+                    curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+                    sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+                  displayName: "Install Terraform"
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download Init Artifact"
+                  inputs:
+                    buildType: "current"
+                    artifactName: "cd-tf-init-${{ parameters.environment }}"
+                    targetPath: "$(Pipeline.Workspace)/tf-init"
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download Plan Artifact"
+                  inputs:
+                    buildType: "current"
+                    artifactName: "cd-tf-plan-${{ parameters.environment }}"
+                    targetPath: "$(Pipeline.Workspace)/tf-plan"
+
+                - task: AzureCLI@2
+                  displayName: "Terraform Apply"
+                  inputs:
+                    azureSubscription: "${{ parameters.azureServiceConnection }}"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    addSpnToEnvironment: true
+                    workingDirectory: "$(workingDirectory)"
+                    inlineScript: |
+                      set -euo pipefail
+                      tar -xzf "$(Pipeline.Workspace)/tf-init/tf-init.tar.gz"
+                      cp "$(Pipeline.Workspace)/tf-plan/tfplan" ./tfplan
+
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      if [ -n "${idToken:-}" ]; then
+                        export ARM_USE_OIDC=true
+                        export ARM_OIDC_TOKEN="$idToken"
+                      else
+                        export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                      fi
+
+                      terraform apply -input=false -auto-approve tfplan

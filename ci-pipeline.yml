@@ -1,0 +1,391 @@
+trigger:
+  branches:
+    include:
+      - feature
+      - feature/*
+      - main
+      - develop
+  paths:
+    include:
+      - env/**
+      - module/**
+      - ci-pipeline.yml
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+      - feature
+      - feature/*
+  paths:
+    include:
+      - env/**
+      - module/**
+      - ci-pipeline.yml
+
+parameters:
+  - name: environment
+    displayName: "Target Environment"
+    type: string
+    default: "dev"
+    values:
+      - dev
+      - qa
+      - prod
+
+  - name: terraformVersion
+    displayName: "Terraform Version"
+    type: string
+    default: "1.14.8"
+
+  - name: azureServiceConnection
+    displayName: "Azure Service Connection Name"
+    type: string
+    default: "azure-service-connection"
+
+  - name: failOnSecurityFindings
+    displayName: "Fail Pipeline on Security Findings"
+    type: boolean
+    default: true
+
+  - name: runCostEstimation
+    displayName: "Run Infracost Monthly Cost Estimation"
+    type: boolean
+    default: true
+
+  - name: useRemoteBackend
+    displayName: "Use Remote AzureRM Backend State"
+    type: boolean
+    default: false
+
+  - name: backendResourceGroupName
+    displayName: "Backend Resource Group (if Remote Backend enabled)"
+    type: string
+    default: "rg-terraform-state"
+
+  - name: backendStorageAccountName
+    displayName: "Backend Storage Account (if Remote Backend enabled)"
+    type: string
+    default: "stnextopstfstate"
+
+  - name: backendContainerName
+    displayName: "Backend Container Name (if Remote Backend enabled)"
+    type: string
+    default: "tfstate"
+
+variables:
+  workingDirectory: "env/${{ parameters.environment }}"
+  backendKey: "${{ parameters.environment }}.terraform.tfstate"
+  TF_IN_AUTOMATION: "true"
+  FAIL_ON_FINDINGS: ${{ lower(parameters.failOnSecurityFindings) }}
+
+stages:
+  # ============================================================================
+  # STAGE 1: Format, Lint & All OWASP Security Checks (Hard Gate)
+  # ============================================================================
+  - stage: Security_Checks
+    displayName: "1. Security & Lint Checks (Fmt, TFLint, Gitleaks, Checkov, Trivy)"
+    jobs:
+      - job: All_Security_Tools
+        displayName: "Run All Security & Lint Tools"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            displayName: "Checkout Repo (Full History)"
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+
+              curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+
+              GITLEAKS_VERSION="8.21.2"
+              curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+              sudo tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+
+              python3 -m pip install --quiet --upgrade pip checkov
+
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+            displayName: "Install All Security & Lint Tools"
+
+          - bash: |
+              set -euo pipefail
+              mkdir -p "$(Build.ArtifactStagingDirectory)/security-reports"
+              OVERALL_EXIT=0
+
+              echo "=== [1/5] Terraform Format Check ==="
+              terraform fmt -check -recursive -diff || OVERALL_EXIT=1
+
+              echo "=== [2/5] TFLint Recursive Check ==="
+              if [ -f ".tflint.hcl" ]; then tflint --init; fi
+              tflint --recursive || OVERALL_EXIT=1
+
+              echo "=== [3/5] Gitleaks Secret Scan (OWASP A02/A07) ==="
+              gitleaks detect --source . \
+                --report-format sarif \
+                --report-path "$(Build.ArtifactStagingDirectory)/security-reports/gitleaks.sarif" \
+                --verbose || OVERALL_EXIT=1
+
+              echo "=== [4/5] Checkov IaC & OWASP Security Scan ==="
+              checkov -d . \
+                --framework terraform \
+                --output cli \
+                --output junitxml \
+                --output-file-path "$(Build.ArtifactStagingDirectory)/security-reports" || OVERALL_EXIT=1
+
+              echo "=== [5/5] Trivy Misconfig, Secret & Vulnerability Scan ==="
+              trivy fs . \
+                --scanners misconfig,secret,vuln \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --format table || OVERALL_EXIT=1
+              trivy fs . \
+                --scanners misconfig,secret,vuln \
+                --format json \
+                --output "$(Build.ArtifactStagingDirectory)/security-reports/trivy-report.json" || true
+
+              if [ "$FAIL_ON_FINDINGS" = "true" ] && [ "$OVERALL_EXIT" -ne 0 ]; then
+                echo "##[error]One or more security/lint checks failed. Stopping CI pipeline."
+                exit 1
+              fi
+            displayName: "Run Format, TFLint, Gitleaks, Checkov & Trivy"
+
+          - task: PublishTestResults@2
+            displayName: "Publish Checkov Results"
+            condition: always()
+            inputs:
+              testResultsFormat: "JUnit"
+              testResultsFiles: "$(Build.ArtifactStagingDirectory)/security-reports/results_junitxml.xml"
+              testRunTitle: "Checkov IaC Security Scan"
+              failTaskOnFailedTests: false
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Security Reports"
+            condition: always()
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/security-reports"
+              artifact: "security-reports"
+              publishLocation: "pipeline"
+
+  # ============================================================================
+  # STAGE 2: Terraform Init
+  # ============================================================================
+  - stage: Terraform_Init
+    displayName: "2. Terraform Init (${{ parameters.environment }})"
+    dependsOn: Security_Checks
+    condition: succeeded()
+    jobs:
+      - job: Init
+        displayName: "Terraform Init"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+            displayName: "Install Terraform"
+
+          - ${{ if eq(parameters.useRemoteBackend, true) }}:
+            - task: AzureCLI@2
+              displayName: "Terraform Init (Remote Backend)"
+              inputs:
+                azureSubscription: "${{ parameters.azureServiceConnection }}"
+                scriptType: "bash"
+                scriptLocation: "inlineScript"
+                addSpnToEnvironment: true
+                workingDirectory: "$(workingDirectory)"
+                inlineScript: |
+                  set -euo pipefail
+                  export ARM_CLIENT_ID="$servicePrincipalId"
+                  export ARM_TENANT_ID="$tenantId"
+                  export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                  if [ -n "${idToken:-}" ]; then
+                    export ARM_USE_OIDC=true
+                    export ARM_OIDC_TOKEN="$idToken"
+                  else
+                    export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                  fi
+
+                  terraform init -input=false \
+                    -backend-config="resource_group_name=${{ parameters.backendResourceGroupName }}" \
+                    -backend-config="storage_account_name=${{ parameters.backendStorageAccountName }}" \
+                    -backend-config="container_name=${{ parameters.backendContainerName }}" \
+                    -backend-config="key=$(backendKey)"
+
+          - ${{ if eq(parameters.useRemoteBackend, false) }}:
+            - bash: |
+                set -euo pipefail
+                cd "$(workingDirectory)"
+                terraform init -input=false -backend=false
+              displayName: "Terraform Init (Local)"
+
+          - bash: |
+              set -euo pipefail
+              cd "$(workingDirectory)"
+              mkdir -p "$(Build.ArtifactStagingDirectory)/tf-init"
+              tar -czf "$(Build.ArtifactStagingDirectory)/tf-init/tf-init.tar.gz" .terraform .terraform.lock.hcl
+            displayName: "Archive Init Providers"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Init Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tf-init"
+              artifact: "tf-init-${{ parameters.environment }}"
+              publishLocation: "pipeline"
+
+  # ============================================================================
+  # STAGE 3: Terraform Validate
+  # ============================================================================
+  - stage: Terraform_Validate
+    displayName: "3. Terraform Validate (${{ parameters.environment }})"
+    dependsOn: Terraform_Init
+    condition: succeeded()
+    jobs:
+      - job: Validate
+        displayName: "Terraform Validate"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+            displayName: "Install Terraform"
+
+          - task: DownloadPipelineArtifact@2
+            displayName: "Download Init Artifact"
+            inputs:
+              buildType: "current"
+              artifactName: "tf-init-${{ parameters.environment }}"
+              targetPath: "$(Pipeline.Workspace)/tf-init"
+
+          - bash: |
+              set -euo pipefail
+              cd "$(workingDirectory)"
+              tar -xzf "$(Pipeline.Workspace)/tf-init/tf-init.tar.gz"
+              terraform validate
+            displayName: "Terraform Validate"
+
+  # ============================================================================
+  # STAGE 4: Terraform Plan & Cost Estimation (Infracost)
+  # ============================================================================
+  - stage: Terraform_Plan_Cost
+    displayName: "4. Terraform Plan & Cost (${{ parameters.environment }})"
+    dependsOn: Terraform_Validate
+    condition: succeeded()
+    jobs:
+      - job: Plan_And_Cost
+        displayName: "Terraform Plan & Infracost"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              curl -sSL "https://releases.hashicorp.com/terraform/${{ parameters.terraformVersion }}/terraform_${{ parameters.terraformVersion }}_linux_amd64.zip" -o /tmp/terraform.zip
+              sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+            displayName: "Install Terraform"
+
+          - task: DownloadPipelineArtifact@2
+            displayName: "Download Init Artifact"
+            inputs:
+              buildType: "current"
+              artifactName: "tf-init-${{ parameters.environment }}"
+              targetPath: "$(Pipeline.Workspace)/tf-init"
+
+          - task: AzureCLI@2
+            displayName: "Terraform Plan"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: "bash"
+              scriptLocation: "inlineScript"
+              addSpnToEnvironment: true
+              workingDirectory: "$(workingDirectory)"
+              inlineScript: |
+                set -euo pipefail
+                tar -xzf "$(Pipeline.Workspace)/tf-init/tf-init.tar.gz"
+
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                if [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                fi
+
+                VAR_FILE_ARG=""
+                if [ -f "terraform.tfvars" ]; then
+                  VAR_FILE_ARG="-var-file=terraform.tfvars"
+                fi
+
+                terraform plan -input=false $VAR_FILE_ARG -out=tfplan
+                mkdir -p "$(Build.ArtifactStagingDirectory)/tf-plan"
+                cp tfplan "$(Build.ArtifactStagingDirectory)/tf-plan/tfplan"
+                terraform show -no-color tfplan > "$(Build.ArtifactStagingDirectory)/tf-plan/tfplan.txt"
+
+          - ${{ if eq(parameters.runCostEstimation, true) }}:
+            - bash: |
+                set -euo pipefail
+                curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+                cd "$(workingDirectory)"
+                mkdir -p "$(Build.ArtifactStagingDirectory)/cost-report"
+
+                if [ -z "${INFRACOST_API_KEY:-}" ] || [[ "${INFRACOST_API_KEY}" == \$\(* ]]; then
+                  echo "##[warning]INFRACOST_API_KEY is not set. Add it as a secret pipeline variable to enable live Infracost breakdown."
+                  exit 0
+                fi
+
+                VAR_FILE_ARG=""
+                if [ -f "terraform.tfvars" ]; then
+                  VAR_FILE_ARG="--terraform-var-file=terraform.tfvars"
+                fi
+
+                infracost breakdown --path . $VAR_FILE_ARG \
+                  --format table \
+                  --out-file "$(Build.ArtifactStagingDirectory)/cost-report/infracost.txt"
+
+                infracost breakdown --path . $VAR_FILE_ARG \
+                  --format json \
+                  --out-file "$(Build.ArtifactStagingDirectory)/cost-report/infracost.json"
+
+                cat "$(Build.ArtifactStagingDirectory)/cost-report/infracost.txt"
+
+                if [ "$(Build.Reason)" = "PullRequest" ] && [ -n "${SYSTEM_ACCESSTOKEN:-}" ]; then
+                  infracost comment azure-repos \
+                    --path "$(Build.ArtifactStagingDirectory)/cost-report/infracost.json" \
+                    --repo-url "$(Build.Repository.Uri)" \
+                    --pull-request "$(System.PullRequest.PullRequestId)" \
+                    --azure-access-token "$(System.AccessToken)" \
+                    --behavior update || true
+                fi
+              displayName: "Infracost Monthly Cost Estimation"
+              env:
+                INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+                SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+            - task: PublishPipelineArtifact@1
+              displayName: "Publish Cost Report"
+              condition: succeededOrFailed()
+              inputs:
+                targetPath: "$(Build.ArtifactStagingDirectory)/cost-report"
+                artifact: "cost-report-${{ parameters.environment }}"
+                publishLocation: "pipeline"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Plan Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tf-plan"
+              artifact: "tf-plan-${{ parameters.environment }}"
+              publishLocation: "pipeline"
